@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GRAVITY FLIP — one prompt, one agent, one game</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #050510; height: 100%; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #050510; }
+  canvas { width: min(100vw, 177.78vh); height: min(100vh, 56.25vw); display: block; background: #070718; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/*
+ * GRAVITY FLIP — a one-button neon arcade runner.
+ * One prompt built this whole file: flip gravity, dodge the spikes,
+ * grab 20 glowing orbs to win. 3 lives. SPACE / click / tap flips.
+ * Play it: open this file in a browser, press SPACE to start.
+ * ?autoplay=1 plays itself (used to record the demo video).
+ * ?seed=N fixes the level layout for a deterministic run.
+ */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+
+// ---- deterministic RNG (mulberry32) -------------------------------------
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const params = new URLSearchParams(location.search);
+const SEED = parseInt(params.get('seed') || '7', 10);
+const AUTOPLAY = params.get('autoplay') === '1';
+
+// ---- constants ------------------------------------------------------------
+const FLOOR_Y = 648;      // top edge of the floor strip
+const CEIL_Y = 72;        // bottom edge of the ceiling strip
+const PLAYER_X = 220;
+const PLAYER_S = 36;
+const GRAV = 2600;
+const SPEED0 = 560;
+const ORBS_TO_WIN = 20;
+
+// ---- state ----------------------------------------------------------------
+let rng, spikes, orbs, particles, trail;
+let player, state, lives, orbsGot, score, distance, speed, spawnX, elapsed, flashT, invulnT, shakeT, flips;
+let startedAt = 0, wonAt = 0;
+
+function reset(seed) {
+  rng = mulberry32(seed);
+  spikes = []; orbs = []; particles = []; trail = [];
+  player = { y: FLOOR_Y - PLAYER_S, vy: 0, grav: 1, onGround: true, rot: 0 };
+  state = 'title'; lives = 3; orbsGot = 0; score = 0;
+  distance = 0; speed = SPEED0; spawnX = W + 80;
+  elapsed = 0; flashT = 0; invulnT = 0; shakeT = 0; flips = 0;
+  startedAt = 0; wonAt = 0;
+  seedLevel();
+}
+
+// ---- level generation ------------------------------------------------------
+// The level is generated ahead of the player in chunks. Every chunk is one of
+// a few hand-tuned patterns so the run is always fair: spikes never block both
+// surfaces at the same x, and every orb sits on a reachable path.
+function seedLevel() {
+  // A short safe runway at the start, then patterns until 20 orbs exist.
+  let x = W + 120;
+  let placed = 0;
+  const patterns = [
+    // [spikeSide, orbSide] — spikeSide: 'floor' | 'ceil' | 'none'; orbSide likewise
+    ['floor', 'ceil'], ['ceil', 'floor'], ['none', 'floor'], ['none', 'ceil'],
+    ['floor', 'floor'], ['ceil', 'ceil'], ['none', 'floor'], ['floor', 'ceil'],
+    ['ceil', 'floor'], ['none', 'ceil'], ['none', 'floor'], ['ceil', 'floor'],
+  ];
+  let guard = 0;
+  // 26 orbs in the level, win at 20 — a missed orb never soft-locks the run.
+  while (placed < ORBS_TO_WIN + 6 && guard++ < 400) {
+    const p = patterns[Math.floor(rng() * patterns.length)];
+    const gap = 220 + rng() * 90;
+    if (p[0] === 'floor') spikes.push({ x, side: 'floor', w: 42, h: 46 });
+    if (p[0] === 'ceil') spikes.push({ x, side: 'ceil', w: 42, h: 46 });
+    const oy = p[1] === 'floor' ? FLOOR_Y - 46 : p[1] === 'ceil' ? CEIL_Y + 46 : H / 2;
+    // Never put an orb inside a spike on the same side.
+    orbs.push({ x: x + 150, y: oy, r: 14, got: false, bob: rng() * 6.28 });
+    placed++;
+    x += gap + 200;
+  }
+}
+
+// ---- input -----------------------------------------------------------------
+function flip() {
+  if (state !== 'playing') return;
+  player.grav *= -1;
+  player.vy = -player.grav * 240;
+  player.onGround = false;
+  flips++;
+  burst(player.x + PLAYER_S / 2, player.y + PLAYER_S / 2, '#22d3ee', 10);
+}
+function startGame() {
+  if (state === 'title' || state === 'win' || state === 'over') {
+    reset(SEED);
+    state = 'playing';
+    startedAt = performance.now();
+  }
+}
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); if (state === 'playing') flip(); else startGame(); }
+  if (e.code === 'KeyR') startGame();
+  if (e.code === 'Enter' && state !== 'playing') startGame();
+});
+cv.addEventListener('pointerdown', () => { if (state === 'playing') flip(); else startGame(); });
+
+// ---- particles --------------------------------------------------------------
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    particles.push({ x, y, vx: (Math.random() - 0.5) * 420, vy: (Math.random() - 0.5) * 420, life: 0.5 + Math.random() * 0.4, max: 0.9, color, r: 2 + Math.random() * 3 });
+  }
+}
+
+// ---- autoplay bot (drives the demo recording) -------------------------------
+function autoThink() {
+  if (!AUTOPLAY || state !== 'playing') return;
+  const px = PLAYER_X + PLAYER_S;
+  const look = 300;
+  const cur = player.grav > 0 ? 'floor' : 'ceil';
+  const other = cur === 'floor' ? 'ceil' : 'floor';
+  let spikeAhead = null, orbAhead = null;
+  for (const s of spikes) {
+    if (s.x + s.w > px && s.x < px + look && (!spikeAhead || s.x < spikeAhead.x)) spikeAhead = s;
+  }
+  for (const o of orbs) {
+    if (!o.got && o.x > px && o.x < px + 560 && (!orbAhead || o.x < orbAhead.x)) orbAhead = o;
+  }
+  const spikeOnMine = spikeAhead && spikeAhead.side === cur;
+  const spikeOnOther = spikes.some(s => s.x + s.w > px && s.x < px + look && s.side === other);
+  if (spikeOnMine && !spikeOnOther) { flip(); return; }
+  if (orbAhead) {
+    const orbSide = orbAhead.y < H / 2 ? 'ceil' : (orbAhead.y > H - 200 ? 'floor' : 'mid');
+    if (orbSide === other && !spikeOnOther) { flip(); return; }
+  }
+}
+
+// ---- update -----------------------------------------------------------------
+function update(dt) {
+  elapsed += dt;
+  if (flashT > 0) flashT -= dt;
+  if (invulnT > 0) invulnT -= dt;
+  if (shakeT > 0) shakeT -= dt;
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  if (state !== 'playing') return;
+  autoThink();
+  speed = SPEED0 + Math.min(120, distance * 0.012);
+  distance += speed * dt;
+  score = Math.floor(distance / 10) + orbsGot * 50;
+
+  // player physics
+  player.vy += GRAV * player.grav * dt;
+  player.y += player.vy * dt;
+  player.rot += dt * 6 * player.grav;
+  if (player.grav > 0 && player.y >= FLOOR_Y - PLAYER_S) { player.y = FLOOR_Y - PLAYER_S; player.vy = 0; player.onGround = true; }
+  if (player.grav < 0 && player.y <= CEIL_Y) { player.y = CEIL_Y; player.vy = 0; player.onGround = true; }
+  trail.push({ x: PLAYER_X + PLAYER_S / 2, y: player.y + PLAYER_S / 2, life: 0.25 });
+  trail = trail.filter(t => (t.life -= dt) > 0);
+
+  // move world
+  for (const s of spikes) s.x -= speed * dt;
+  for (const o of orbs) { o.x -= speed * dt; o.bob += dt * 4; }
+  spikes = spikes.filter(s => s.x + s.w > -60);
+  orbs = orbs.filter(o => o.x > -60 || !o.got);
+
+  // orb pickup
+  const pcx = PLAYER_X + PLAYER_S / 2, pcy = player.y + PLAYER_S / 2;
+  for (const o of orbs) {
+    if (o.got) continue;
+    const dx = o.x - pcx, dy = o.y + Math.sin(o.bob) * 5 - pcy;
+    if (dx * dx + dy * dy < (PLAYER_S / 2 + o.r + 26) * (PLAYER_S / 2 + o.r + 26)) {
+      o.got = true; orbsGot++;
+      burst(o.x, o.y, '#f0abfc', 14);
+      if (orbsGot >= ORBS_TO_WIN) {
+        state = 'win'; wonAt = performance.now();
+        burst(pcx, pcy, '#22d3ee', 60); burst(pcx, pcy, '#f0abfc', 60);
+      }
+    }
+  }
+  // spike hit
+  if (invulnT <= 0) {
+    for (const s of spikes) {
+      const sx = s.x, sw = s.w;
+      const sy = s.side === 'floor' ? FLOOR_Y - s.h : CEIL_Y;
+      if (PLAYER_X + 6 < sx + sw - 4 && PLAYER_X + PLAYER_S - 6 > sx + 4 &&
+          player.y + 6 < sy + s.h - 4 && player.y + PLAYER_S - 6 > sy + 4) {
+        lives--; flashT = 0.35; invulnT = 1.4; shakeT = 0.3;
+        burst(pcx, pcy, '#fb7185', 26);
+        if (lives <= 0) { state = 'over'; }
+        break;
+      }
+    }
+  }
+}
+
+// ---- drawing ----------------------------------------------------------------
+function drawBackground(t) {
+  ctx.fillStyle = '#070718';
+  ctx.fillRect(0, 0, W, H);
+  // neon grid, scrolling
+  ctx.strokeStyle = 'rgba(34,211,238,0.10)';
+  ctx.lineWidth = 1;
+  const off = (distance * 0.6) % 64;
+  for (let x = -off; x < W; x += 64) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 64) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  // floor + ceiling strips
+  ctx.fillStyle = '#0b0b26';
+  ctx.fillRect(0, FLOOR_Y, W, H - FLOOR_Y);
+  ctx.fillRect(0, 0, W, CEIL_Y);
+  ctx.fillStyle = '#22d3ee';
+  ctx.fillRect(0, FLOOR_Y, W, 3);
+  ctx.fillStyle = '#e879f9';
+  ctx.fillRect(0, CEIL_Y - 3, W, 3);
+  // speed streaks — faint horizontal dashes that sell the motion
+  if (state === 'playing') {
+    ctx.strokeStyle = 'rgba(34,211,238,0.14)';
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 14; i++) {
+      const sx = ((i * 197 - distance * 2.4) % (W + 240) + W + 240) % (W + 240) - 120;
+      const sy = 150 + ((i * 53) % 420);
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + 46 + (i % 3) * 22, sy); ctx.stroke();
+    }
+  }
+  // distant stars
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  for (let i = 0; i < 40; i++) {
+    const sx = (i * 173 + 40) % W, sy = 100 + ((i * 97) % 440);
+    ctx.globalAlpha = 0.25 + 0.25 * Math.sin(t * 2 + i);
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawSpike(s) {
+  ctx.save();
+  ctx.shadowColor = '#fb7185'; ctx.shadowBlur = 16;
+  ctx.fillStyle = '#fb7185';
+  ctx.beginPath();
+  if (s.side === 'floor') {
+    ctx.moveTo(s.x, FLOOR_Y); ctx.lineTo(s.x + s.w / 2, FLOOR_Y - s.h); ctx.lineTo(s.x + s.w, FLOOR_Y);
+  } else {
+    ctx.moveTo(s.x, CEIL_Y); ctx.lineTo(s.x + s.w / 2, CEIL_Y + s.h); ctx.lineTo(s.x + s.w, CEIL_Y);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawOrb(o) {
+  const y = o.y + Math.sin(o.bob) * 5;
+  ctx.save();
+  ctx.shadowColor = '#f0abfc'; ctx.shadowBlur = 22;
+  ctx.fillStyle = '#f0abfc';
+  ctx.beginPath(); ctx.arc(o.x, y, o.r, 0, 6.2832); ctx.fill();
+  ctx.shadowBlur = 0; ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(o.x, y, o.r * 0.45, 0, 6.2832); ctx.fill();
+  ctx.restore();
+}
+function drawPlayer() {
+  ctx.save();
+  if (invulnT > 0 && Math.floor(elapsed * 14) % 2 === 0) ctx.globalAlpha = 0.35;
+  const cx = PLAYER_X + PLAYER_S / 2, cy = player.y + PLAYER_S / 2;
+  ctx.translate(cx, cy);
+  ctx.rotate(player.grav > 0 ? 0 : Math.PI);
+  ctx.shadowColor = '#22d3ee'; ctx.shadowBlur = 24;
+  ctx.fillStyle = '#22d3ee';
+  ctx.beginPath();
+  ctx.roundRect(-PLAYER_S / 2, -PLAYER_S / 2, PLAYER_S, PLAYER_S, 9);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#0b0b26';
+  ctx.beginPath(); ctx.arc(-6, -4, 5, 0, 6.2832); ctx.arc(8, -4, 5, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(-5, -4, 2.2, 0, 6.2832); ctx.arc(9, -4, 2.2, 0, 6.2832); ctx.fill();
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.textBaseline = 'top';
+  ctx.font = '700 30px "DejaVu Sans", sans-serif';
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = '#22d3ee'; ctx.shadowBlur = 12;
+  ctx.fillText('◉ ORBS  ' + orbsGot + ' / ' + ORBS_TO_WIN, 28, 152);
+  ctx.shadowBlur = 0;
+  ctx.font = '700 26px "DejaVu Sans", sans-serif';
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillText('SCORE ' + score, 28, 196);
+  // hearts
+  for (let i = 0; i < 3; i++) {
+    ctx.font = '34px "DejaVu Sans", sans-serif';
+    ctx.fillStyle = i < lives ? '#fb7185' : 'rgba(148,163,184,0.35)';
+    ctx.shadowColor = i < lives ? '#fb7185' : 'transparent'; ctx.shadowBlur = i < lives ? 14 : 0;
+    ctx.fillText('♥', W - 150 + i * 46, 92);
+  }
+  ctx.shadowBlur = 0;
+  ctx.font = '700 24px "DejaVu Sans", sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.textAlign = 'center';
+  ctx.fillText('GRAVITY FLIP', W / 2, 92);
+  ctx.font = '400 18px "DejaVu Sans", sans-serif';
+  ctx.fillStyle = 'rgba(148,163,184,0.9)';
+  ctx.fillText('SPACE / TAP = flip gravity', W / 2, 124);
+  ctx.textAlign = 'left';
+  ctx.restore();
+}
+function overlay(title, sub, accent) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,5,16,0.72)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.shadowColor = accent; ctx.shadowBlur = 34;
+  ctx.fillStyle = accent;
+  ctx.font = '800 92px "DejaVu Sans", sans-serif';
+  ctx.fillText(title, W / 2, 250);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#fff';
+  ctx.font = '400 30px "DejaVu Sans", sans-serif';
+  ctx.fillText(sub, W / 2, 380);
+  ctx.font = '400 24px "DejaVu Sans", sans-serif';
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillText('Press SPACE or R to play again', W / 2, 440);
+  ctx.restore();
+}
+function draw(t) {
+  ctx.save();
+  if (shakeT > 0) ctx.translate((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12);
+  drawBackground(t);
+  // trail
+  for (const tr of trail) {
+    ctx.globalAlpha = tr.life * 2.4;
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath(); ctx.arc(tr.x, tr.y, 10, 0, 6.2832); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const s of spikes) drawSpike(s);
+  for (const o of orbs) if (!o.got) drawOrb(o);
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.2832); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (state !== 'title') drawPlayer();
+  if (flashT > 0) { ctx.fillStyle = 'rgba(251,113,133,' + (flashT * 0.9) + ')'; ctx.fillRect(0, 0, W, H); }
+  if (state === 'playing' || state === 'win' || state === 'over') drawHUD();
+  if (state === 'title') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(5,5,16,0.62)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#22d3ee'; ctx.shadowBlur = 40;
+    ctx.fillStyle = '#22d3ee';
+    ctx.font = '800 110px "DejaVu Sans", sans-serif';
+    ctx.fillText('GRAVITY FLIP', W / 2, 220);
+    ctx.shadowColor = '#e879f9'; ctx.shadowBlur = 30;
+    ctx.fillStyle = '#f0abfc';
+    ctx.font = '400 34px "DejaVu Sans", sans-serif';
+    ctx.fillText('Flip gravity · Dodge the spikes · Grab 20 orbs', W / 2, 360);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#fff';
+    ctx.font = '700 30px "DejaVu Sans", sans-serif';
+    if (Math.floor(t * 2) % 2 === 0) ctx.fillText('Press SPACE to play', W / 2, 450);
+    ctx.font = '400 22px "DejaVu Sans", sans-serif';
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText('Built by an AI agent from ONE prompt · make.fun', W / 2, 520);
+    ctx.restore();
+  }
+  if (state === 'win') overlay('YOU WIN!', '20 orbs · ' + flips + ' flips · score ' + score, '#22d3ee');
+  if (state === 'over') overlay('GAME OVER', orbsGot + ' / ' + ORBS_TO_WIN + ' orbs · score ' + score, '#fb7185');
+  ctx.restore();
+}
+
+// ---- main loop ---------------------------------------------------------------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw(now / 1000);
+  requestAnimationFrame(frame);
+}
+reset(SEED);
+if (AUTOPLAY) { state = 'playing'; startedAt = performance.now(); }
+window.__game = {
+  get state() { return state; },
+  get lives() { return lives; },
+  get orbs() { return orbsGot; },
+  get score() { return score; },
+  get flips() { return flips; },
+  start: startGame, flip,
+};
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
